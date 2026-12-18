@@ -1,0 +1,68 @@
+name: Sync sitemap from FeeCalc
+
+# The root sitemap.xml (the one root robots.txt points crawlers to)
+# mirrors the FeeCalc sitemap, which is auto-generated on every push
+# in the fee-calculator repo. This workflow copies the live FeeCalc
+# sitemap here hourly, on pushes to this repo, and on manual runs,
+# committing only when it changed. Do not edit root sitemap.xml by
+# hand; it will be overwritten from FeeCalc.
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Hourly at :17 UTC.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-sitemap
+  cancel-in-progress: false
+
+jobs:
+  sync-sitemap:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Sync sitemap.xml from live FeeCalc sitemap
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3; do
+            # Cache-buster query so a stale CDN copy is not synced.
+            curl -fsSL --retry 3 "https://feecalculator.github.io/fee-calculator/sitemap.xml?v=$(date +%s)" -o /tmp/fee-calculator-sitemap.xml
+            python3 - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse("/tmp/fee-calculator-sitemap.xml").getroot()
+          ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+          locs = [el.text.strip() for el in root.findall(".//sm:loc", ns) if el.text]
+          base = "https://feecalculator.github.io/fee-calculator/"
+          if len(locs) < 10 or base not in locs or not all(loc.startswith(base) for loc in locs):
+              sys.exit("error: fetched FeeCalc sitemap failed validation; not syncing")
+          print("Fetched FeeCalc sitemap validated: {} URLs".format(len(locs)))
+          PY
+            cp /tmp/fee-calculator-sitemap.xml sitemap.xml
+            if git diff --quiet -- sitemap.xml; then
+              echo "Root sitemap.xml already matches FeeCalc; nothing to commit."
+              exit 0
+            fi
+            git add sitemap.xml
+            git commit -m "Sync sitemap.xml from FeeCalc"
+            if git push origin HEAD:main; then
+              echo "Pushed synced root sitemap.xml."
+              exit 0
+            fi
+            echo "Push rejected (main moved during the run); retrying on latest main."
+            git fetch origin main
+            git reset --hard origin/main
+          done
+          echo "::error::Could not push synced sitemap.xml after 3 attempts."
+          exit 1
